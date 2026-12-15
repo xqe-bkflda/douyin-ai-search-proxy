@@ -20,7 +20,7 @@ Claude Code / NextChat / LobeChat
 
 - `POST /v1/chat/completions` —— 标准 OpenAI 格式，`stream: true` / `false` 都行
 - `GET /v1/models` —— 假模型列表，客户端要这个才肯连
-- `GET /search` —— 不套 OpenAI 壳，直接透传上游 SSE
+- `GET /search` —— 不套 OpenAI 壳，直接透传上游 SSE（`?keyword=xxx`，中文记得 URL 编码）
 - `GET /start` —— 抖音首页那些推荐问句
 - `GET /health` —— 探活
 
