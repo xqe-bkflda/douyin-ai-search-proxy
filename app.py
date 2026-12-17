@@ -41,6 +41,14 @@ REQUIRED = {
     "token": "search",
 }
 
+# 页面点「深度解答」按钮时前端多带的参数；deep 模式自动补齐
+DEEP_PARAMS = {
+    "enable_ai_search_deep_think": "1",
+    "ai_search_deep_think_network_mode": "0",
+    "enter_method": "click_repeat_answer",
+    "search_source": "click_repeat_answer",
+}
+
 # device_id 决定会话归属：同一个 device_id + conversation_id 才能续上上一轮。
 # 想给不同客户端分独立会话，就给它们不同的 device_id。
 DEFAULT_DEVICE_ID = os.getenv("DY_DEVICE_ID", "7712821478274369087")
@@ -48,9 +56,18 @@ DEFAULT_DEVICE_ID = os.getenv("DY_DEVICE_ID", "7712821478274369087")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
-MODELS = ["douyin-ai-search", "抖音AI搜索", "gpt-4o-mini"]
+MODELS = ["douyin-ai-search", "douyin-ai-search-deep", "抖音AI搜索", "gpt-4o-mini"]
 
 app = FastAPI(title="抖音 AI 搜索 · OpenAI 兼容反向代理", version="1.0.0")
+
+
+def apply_mode(extra: dict) -> dict:
+    """deep 模式补齐「深度解答」参数；普通模式原样返回。"""
+    extra = dict(extra or {})
+    if str(extra.get("mode", "")).lower() == "deep":
+        for k, v in DEEP_PARAMS.items():
+            extra.setdefault(k, v)
+    return extra
 
 
 def build_params(keyword: str, extra: dict) -> dict:
@@ -60,6 +77,12 @@ def build_params(keyword: str, extra: dict) -> dict:
     for k in ("conversation_id", "search_id"):
         if extra.get(k):
             params[k] = extra[k]
+    if str(extra.get("mode", "")).lower() == "deep":
+        for k, v in DEEP_PARAMS.items():
+            if extra.get(k) is not None:
+                params[k] = extra[k]
+            else:
+                params[k] = v
     # 前端还会带一堆标记位，传过去更接近真实流量
     for k in ("need_integration_card", "enable_ai_tab_new_framework",
               "pc_ai_search_enable_rich_media", "enable_multiple_chat_msite"):
@@ -104,19 +127,27 @@ def upstream_headers(keyword: str) -> dict:
 
 
 def parse_frame(frame: bytes):
-    """从一帧 SSE 里抽出 (增量文本, 新卡片, 引用列表)。"""
+    """从一帧 SSE 里抽出 (增量文本, meta, 引用, 思考链, 检索词)。"""
     m = re.search(rb"^data:(.*)$", frame, re.M)
     if not m:
-        return [], None, []
+        return [], None, [], [], []
     try:
         obj = json.loads(m.group(1))
     except Exception:
-        return [], None, []
+        return [], None, [], [], []
 
-    deltas, refs = [], []
+    deltas, refs, thinking, queries = [], [], [], []
     for item in (obj.get("data") or []):
         disp = (item.get("display") or {}).get("display") or {}
         for span in (disp.get("generation_spans") or []):
+            cot = span.get("cot") or {}
+            if cot.get("text"):
+                thinking.append(cot["text"])           # type=11 思考链
+            for sq in (cot.get("search_queries") or []):
+                if sq not in queries:
+                    queries.append(sq)
+            if span.get("type") == 11:
+                continue                               # 别把思考链拼进答案
             text = (span.get("text") or {}).get("content")
             if text:
                 deltas.append(text)
@@ -143,11 +174,11 @@ def parse_frame(frame: bytes):
         "search_id": obj.get("search_id"),
         "conversation_rank": obj.get("conversation_rank"),
     }
-    return deltas, meta, refs
+    return deltas, meta, refs, thinking, queries
 
 
 async def upstream_stream(client: httpx.AsyncClient, keyword: str, extra: dict):
-    """向上游要 SSE，边收边吐。产出 ('delta', text) / ('meta', meta) / ('refs', refs)。"""
+    """边收边吐。产出 delta / meta / refs / thinking / queries。"""
     url = BASE_URL + STREAM_PATH
     params = build_params(keyword, extra)
     async with client.stream("GET", url, params=params,
@@ -162,9 +193,13 @@ async def upstream_stream(client: httpx.AsyncClient, keyword: str, extra: dict):
             buf += chunk
             while b"\n\n" in buf:
                 frame, buf = buf.split(b"\n\n", 1)
-                deltas, meta, refs = parse_frame(frame)
+                deltas, meta, refs, thinking, queries = parse_frame(frame)
                 if deltas:
                     yield ("delta", "".join(deltas))
+                if thinking:
+                    yield ("thinking", "".join(thinking))
+                if queries:
+                    yield ("queries", queries)
                 if refs:
                     yield ("refs", refs)
                 if meta and meta.get("conversation_id"):
@@ -201,17 +236,21 @@ async def chat_completions(request: Request):
     cid = f"chatcmpl-{random.random():.16f}".replace(".", "")[:24]
     created = int(time.time())
 
-    extra = {
+    mode = body.get("mode") or request.headers.get("X-Mode")
+    if not mode and str(model).endswith("-deep"):
+        mode = "deep"
+    extra = apply_mode({
         "conversation_id": request.headers.get("X-Conversation-Id") or body.get("conversation_id"),
         "search_id": request.headers.get("X-Search-Id") or body.get("search_id"),
         "device_id": request.headers.get("X-Device-Id"),
-    }
+        "mode": mode,
+    })
 
     headers = {"User-Agent": UA}
 
     if not stream:
-        answer, refs, meta = [], [], {}
-        async with httpx.AsyncClient(timeout=120, headers=headers) as client:
+        answer, refs, meta, thinking, queries = [], [], {}, [], []
+        async with httpx.AsyncClient(timeout=180, headers=headers) as client:
             async for kind, payload in upstream_stream(client, keyword, extra):
                 if kind == "delta":
                     answer.append(payload)
@@ -219,7 +258,12 @@ async def chat_completions(request: Request):
                     refs = payload
                 elif kind == "meta":
                     meta = payload
+                elif kind == "thinking":
+                    thinking.append(payload)
+                elif kind == "queries":
+                    queries = payload
         text = "".join(answer)
+        thought = "".join(thinking)
         return JSONResponse({
             "id": cid,
             "object": "chat.completion",
@@ -230,11 +274,13 @@ async def chat_completions(request: Request):
                 "message": {"role": "assistant", "content": text},
                 "finish_reason": "stop",
             }],
-            "douyin": {**meta, "refs": refs},
+            "douyin": {**meta, "refs": refs,
+                       "deep": bool(thought), "thinking": thought,
+                       "search_queries": queries},
         })
 
     async def gen():
-        async with httpx.AsyncClient(timeout=120, headers=headers) as client:
+        async with httpx.AsyncClient(timeout=180, headers=headers) as client:
             first = {
                 "id": cid, "object": "chat.completion.chunk", "created": created,
                 "model": model,
@@ -245,7 +291,8 @@ async def chat_completions(request: Request):
 
             try:
                 async for kind, payload in upstream_stream(client, keyword, extra):
-                    if kind != "delta":
+                    # 深度模式：思考链也当增量文本吐出来，再吐答案
+                    if kind not in ("delta", "thinking"):
                         continue
                     chunk = {
                         "id": cid, "object": "chat.completion.chunk", "created": created,
@@ -281,9 +328,12 @@ async def raw_search(request: Request):
         raise HTTPException(status_code=400, detail="keyword required")
     extra = {k: request.query_params.get(k) for k in
              ("conversation_id", "search_id", "device_id")}
+    mode = request.query_params.get("mode", "")
+    if mode:
+        extra["mode"] = mode
 
     async def gen():
-        async with httpx.AsyncClient(timeout=120) as client:
+        async with httpx.AsyncClient(timeout=180) as client:
             async for kind, payload in upstream_stream(client, keyword, extra):
                 if kind == "delta":
                     yield f"data: {json.dumps({'delta': payload}, ensure_ascii=False)}\n\n"

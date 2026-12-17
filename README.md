@@ -18,13 +18,13 @@ Claude Code / NextChat / LobeChat
 
 ## 能干嘛
 
-- `POST /v1/chat/completions` —— 标准 OpenAI 格式，`stream: true` / `false` 都行
+- `POST /v1/chat/completions` —— 标准 OpenAI 格式，`stream: true` / `false` 都行；支持深度解答
 - `GET /v1/models` —— 假模型列表，客户端要这个才肯连
 - `GET /search` —— 不套 OpenAI 壳，直接透传上游 SSE（`?keyword=xxx`，中文记得 URL 编码）
 - `GET /start` —— 抖音首页那些推荐问句
 - `GET /health` —— 探活
 
-非流式响应里会多带一个 `douyin` 字段，里面是这次会话的 `conversation_id` / `search_id` 和引用视频列表。
+非流式响应里会多带一个 `douyin` 字段，里面是这次会话的 `conversation_id` / `search_id`、引用视频列表，以及深度模式的思考链。
 
 ---
 
@@ -122,6 +122,48 @@ curl -s http://127.0.0.1:8088/v1/chat/completions \
 也可以直接放在 JSON body 里：`{"messages":[...], "conversation_id":"...", "search_id":"..."}`。
 
 不带 id 也行，那就是开新话题。
+
+---
+
+## 深度解答
+
+页面答案卡底部那个「深度解答」按钮，不是把已有内容展开，而是**带新参数重新生成一版**，带思考链。所以慢——实测十几秒，普通模式秒回。
+
+在请求体里加 `mode: "deep"` 就走这个模式：
+
+```bash
+curl -s http://127.0.0.1:8088/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "douyin-ai-search",
+    "messages": [{"role": "user", "content": "2026年人工智能发展趋势"}],
+    "mode": "deep"
+  }'
+```
+
+也可以放 header：`X-Mode: deep`。`/search` 入口用 `?mode=deep`。
+
+客户端如果只认标准 OpenAI 字段，用模型名 `douyin-ai-search-deep` 也行——代理收到带 `-deep` 后缀的模型名会自动切深度模式。
+
+非流式响应里思考链放在 `douyin` 字段：
+
+```json
+{
+  "choices": [{"message": {"role": "assistant", "content": "最终答案……"}}],
+  "douyin": {
+    "deep": true,
+    "thinking": "开始搜索下列内容\n进行了8次搜索……",
+    "search_queries": ["2026年生成式AI发展趋势", "..."],
+    "conversation_id": "...",
+    "search_id": "...",
+    "refs": []
+  }
+}
+```
+
+思考链和答案在**不同的 span**：`generation_spans[].type=11` 的 `cot.text` 是思考链（逐字增量），`type=2` 的 `text.content` 才是答案。代理已经分开拼好了，普通模式没有 type=11 span，`thinking` 自然为空、`deep=false`，行为和以前一样。
+
+流式模式下思考链会当增量文本先吐出来，再吐答案。
 
 ---
 
